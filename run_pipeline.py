@@ -3,15 +3,17 @@
 
 import argparse
 import copy
-import glob
+import hashlib
 import json
 import os
 import statistics
 import urllib.request
-from dataclasses import replace
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import pandas as pd
 import torch
+from filelock import FileLock, Timeout
 from torchvision import datasets
 
 from siamesetta import (
@@ -125,16 +127,52 @@ def cleaning_stats(csv_path, td, tr, labelled):
     return out
 
 
+def tta_metadata(name, args, cleaner):
+    """Bind the cached scores to the detector, independent of downstream choices."""
+    config = asdict(cleaner.cfg)
+    csv_path = Path(config.pop("results_save_path"))
+    config.pop("checkpoint_path")
+    config["normalize_mean"] = list(config["normalize_mean"])
+    config["normalize_std"] = list(config["normalize_std"])
+    config["views"] = cleaner.view_names
+    root = args.animal_root if name == "animal10n" else args.data_dir
+    return {
+        "dataset": name,
+        "data_root": str(Path(root).resolve()),
+        "quick": args.quick,
+        "seed": GLOBAL_SEED,
+        "detector": config,
+        "csv_sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+    }
+
+
+def write_json(path, data):
+    # Readers such as --report should only see complete files.
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def run(name, args):
+    root = Path(args.out_dir)
+    out_dir = root / "quick" / name if args.quick else root / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with FileLock(str(out_dir / ".run.lock"), timeout=0):
+            run_experiment(name, args, out_dir)
+    except Timeout as exc:
+        raise SystemExit(f"Run already active in {out_dir}. Choose another --out-dir.") from exc
+
+
+def run_experiment(name, args, out_dir):
     spec = DATASETS[name]
     td, tr = args.td or spec["td"], args.tr or spec["tr"]
     size = spec.get("image_size", 32)
     scale = (size // 32) ** 2
     batch, accum = 256 // scale, scale
     labelled = spec["noise"][0] != "none"
-    out_dir = os.path.join(args.out_dir, name)
-    os.makedirs(out_dir, exist_ok=True)
-    tta_csv = os.path.join(out_dir, "tta_results.csv")
+    tta_csv = out_dir / "tta_results.csv"
+    metadata_path = out_dir / "tta_metadata.json"
 
     epochs, pairs = spec["epochs"], spec["pairs"]
     ds_epochs, seeds = args.downstream_epochs, args.seeds
@@ -148,20 +186,33 @@ def run(name, args):
         num_classes=spec["num_classes"], device=args.device, epochs=epochs, num_pairs=pairs,
         batch_size=batch, grad_accum_steps=accum, num_workers=args.workers, patience=10,
         k_variants=12, image_size=size, noise=noise_config(name, spec, args),
-        results_save_path=tta_csv, checkpoint_path=os.path.join(out_dir, "siamese.pth"),
+        results_save_path=str(tta_csv), checkpoint_path=str(out_dir / "siamese.pth"),
         normalize_mean=spec["mean"], normalize_std=spec["std"], **SIAMESE_PARAMS)
     cleaner = TTACleaner(cfg)
 
     summary = dict(dataset=name, td=td, tr=tr, quick=args.quick)
-    if args.reuse_tta and os.path.exists(tta_csv):
-        print(f"[1-2/5] reusing {tta_csv}; replaying the identical noisy labels")
+    if args.reuse_tta and tta_csv.exists():
+        expected = tta_metadata(name, args, cleaner)
+        try:
+            saved = json.loads(metadata_path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            saved = None
+        if saved != expected:
+            raise SystemExit(f"Missing or incompatible TTA metadata for {tta_csv}. "
+                             "Run without --reuse-tta to regenerate the scores or use a new --out-dir.")
         cleaner._setup_noise_adder(noisy_ds)
+        cached = pd.read_csv(tta_csv, usecols=["index", "noisy_label"])
+        if (cached["index"].tolist() != list(range(len(noisy_ds)))
+                or cached["noisy_label"].tolist() != list(noisy_ds.targets)):
+            raise SystemExit("Cached rows differ from the current dataset. Run without --reuse-tta.")
+        print(f"[1-2/5] reusing verified scores from {tta_csv}")
     else:
         print(f"[1/5] Siamese training ({epochs} epochs, {pairs:,} pairs/epoch)")
         cleaner.train_model(noisy_ds, use_validation=True, plot_progress=False)
         summary["siamese_test_acc"] = _pct(cleaner.test_model(test_ds)[0])
         print(f"[2/5] TTA scoring over k=12 views -> {tta_csv}")
         cleaner.evaluate_with_tta(noisy_ds)
+        write_json(metadata_path, tta_metadata(name, args, cleaner))
 
     if labelled:
         det = cleaner.calc_cleaning_report(threshold=td)
@@ -178,8 +229,7 @@ def run(name, args):
 
     if not args.skip_downstream:
         base = DownstreamConfig(
-            num_classes=spec["num_classes"], test=spec["family"], test_root=(
-                os.path.join(args.animal_root, "testing") if spec["family"] == "animal" else None),
+            num_classes=spec["num_classes"], test=spec["family"],
             device=args.device, arch=spec["arch"], total_epochs=ds_epochs, patience=None,
             num_workers=args.workers, train_batch_size=batch, grad_accum_steps=accum,
             image_size=size, normalize_mean=spec["mean"], normalize_std=spec["std"],
@@ -189,14 +239,14 @@ def run(name, args):
             print(f"[5/5] downstream {spec['arch']}, {ds_epochs} epochs, seed {seed}")
             cfg_s = replace(base, seed=seed, label=f"CLEANED seed={seed}",
                             checkpoint_path=os.path.join(out_dir, f"downstream_s{seed}.pth"))
-            hist = FinalModelTester(cfg_s, train_dataset=cleaned_ds).train(plot_progress=False)
+            hist = FinalModelTester(cfg_s, train_dataset=cleaned_ds, test_dataset=test_ds).train(
+                plot_progress=False)
             accs.append(_pct(hist["test_accuracy"]))
         summary.update(acc_mean=statistics.mean(accs),
                        acc_std=statistics.stdev(accs) if len(accs) > 1 else 0.0,
                        acc_seeds=accs)
 
-    with open(os.path.join(out_dir, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=2)
+    write_json(out_dir / "summary.json", summary)
     print_table([summary])
 
 
@@ -230,7 +280,7 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dataset", choices=sorted(DATASETS), help="which experiment to run")
     p.add_argument("--report", action="store_true",
-                   help="print the results table over every finished run and exit")
+                   help="show completed runs, including quick runs (use --quick to see only those)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44],
                    help="downstream seeds (default: 42 43 44, as in the paper)")
@@ -238,11 +288,11 @@ def main():
     p.add_argument("--td", type=int, help="override the paper's detection threshold")
     p.add_argument("--tr", type=int, help="override the paper's relabel threshold")
     p.add_argument("--reuse-tta", action="store_true",
-                   help="skip Siamese training + TTA if runs/<dataset>/tta_results.csv exists")
+                   help="reuse verified scores for the same dataset, detector settings and run mode")
     p.add_argument("--skip-downstream", action="store_true",
                    help="stop after cleaning (detection and cleaning numbers only)")
     p.add_argument("--quick", action="store_true",
-                   help="tiny schedule and one seed: checks the pipeline runs, not the numbers")
+                   help="short schedule with one seed, stored under <out-dir>/quick/<dataset>/")
     p.add_argument("--data-dir", default="data")
     p.add_argument("--animal-root", default="data/Animal10N",
                    help="directory holding Animal-10N's training/ and testing/")
@@ -251,8 +301,11 @@ def main():
     args = p.parse_args()
 
     if args.report:
-        rows = [json.load(open(f)) for f in sorted(glob.glob(
-            os.path.join(args.out_dir, "*", "summary.json")))]
+        root = Path(args.out_dir)
+        paths = sorted(root.glob("*/summary.json")) + sorted((root / "quick").glob("*/summary.json"))
+        rows = [json.loads(path.read_bytes()) for path in paths]
+        if args.quick:
+            rows = [row for row in rows if row.get("quick")]
         if not rows:
             raise SystemExit(f"no finished runs under {args.out_dir}/")
         order = list(DATASETS)
